@@ -3,10 +3,120 @@
 #+OPTIONS: d:nil
 
 #+html: <a href="https://www.gnu.org/software/emacs/"><img src="https://img.shields.io/badge/Emacs-30.1-blue.svg" alt="Emacs 30.1"/></a>
+#+html: <a href="https://github.com/emacs-magento/magento2-cli.el/actions/workflows/test.yml"><img src="https://github.com/emacs-magento/magento2-cli.el/actions/workflows/test.yml/badge.svg" alt="CI"/></a>
 
 ** Overview
 
-This package provides an interface for Magento 2 / Adobe commerce command-line tool.
+Run Magento 2 / Adobe Commerce ~bin/magento~ commands from Emacs.
+
+The package reads the project's own command list (~bin/magento list
+--format=json~), so the commands, arguments and options of installed
+extensions are available too.
+
+** Features
+
+- ~M-x magento2-cli-transient~: a [[https://github.com/magit/transient][transient]] menu of every command, grouped by
+  namespace.  Each command has its own menu with its arguments and
+  options, and the default of each option is shown in its description.
+  Extension namespaces are marked ~[ext]~.  ~q~ goes back one level.
+- ~M-x magento2-cli~: pick a command with completion (annotated with its
+  description) and type its arguments.
+- Output goes to a ~*magento2-cli*~ compilation buffer, with colours.
+  Your ~compile-command~ and ~*compilation*~ buffer are left alone.
+- Commands that prompt for input (~admin:user:create~,
+  ~module:uninstall~, ~setup:uninstall~, ...) run in an interactive
+  buffer, so you can answer them.  So do ~setup:install~ and
+  ~config:sensitive:set~ when given ~--interactive~.  From a command
+  menu, ~!~ runs any command interactively.
+- The command list is cached per project, in memory and on disk.
+- Runs ~bin/magento~ locally or in a Docker container.  Locally, it
+  uses the project's [[https://direnv.net/][direnv]] environment: from [[https://github.com/purcell/envrc][envrc.el]] when that is
+  active, otherwise through ~direnv exec~ when the project has an
+  ~.envrc~.
+
+** Requirements
+
+- Emacs 30.1 or later
+- transient 0.7.2 or later (Emacs 30 includes it)
+
+** Installation
+
+The package is not on MELPA yet.  Install it from Git with ~use-package~:
+
+#+begin_src emacs-lisp
+(use-package magento2-cli
+  :vc (:url "https://github.com/emacs-magento/magento2-cli.el"
+       :rev :newest)
+  :bind ("C-c m" . magento2-cli-transient))
+#+end_src
+
+Or clone the repository, add it to ~load-path~ and ~(require 'magento2-cli)~.
+
+** Usage
+
+Open any file or directory inside a Magento project (the directory
+with ~app/etc/config.php~) and run:
+
+| Command                         | Description                                              |
+|---------------------------------+----------------------------------------------------------|
+| ~magento2-cli-transient~        | Menu of all commands, grouped by namespace               |
+| ~magento2-cli~                  | Run a command chosen with completion                     |
+| ~magento2-cli-refresh-commands~ | Re-read the command list, e.g. after installing a module |
+
+In ~magento2-cli~, arguments are split the way a shell splits them, so
+quote a value that contains spaces.  In a command menu, an argument that
+takes several values (such as ~module:status~'s module names) takes them
+separated by spaces.
+
+The first use in a project runs ~bin/magento list~, which takes a
+moment; after that the cached list is used.  Press ~r~ in the main menu
+to refresh it.
+
+** Configuration
+
+| Option                              | Default                                         | Description                                         |
+|-------------------------------------+-------------------------------------------------+-----------------------------------------------------|
+| ~magento2-cli-executable-bin~       | ~"bin/magento"~                                 | Path to ~bin/magento~, relative to the Magento root |
+| ~magento2-cli-run-function~         | ~magento2-cli-run-local~                        | Backend used to read the command list               |
+| ~magento2-cli-run-async-function~   | ~magento2-cli-run-local-async~                  | Backend used to run commands                        |
+| ~magento2-cli-docker-container~     | ~nil~                                           | Container for the Docker backends                   |
+| ~magento2-cli-interactive-commands~ | commands that prompt                            | Commands run in an interactive buffer               |
+| ~magento2-cli-interactive-options~  | ~--interactive~ for two commands                | Options that make a command interactive             |
+| ~magento2-cli-core-namespaces~      | Magento's own namespaces                        | Namespaces not marked ~[ext]~                       |
+| ~magento2-cli-cache-directory~      | ~magento2-cli/cache/~ in ~user-emacs-directory~ | Where the per-project command lists are stored      |
+
+All of them are in ~M-x customize-group RET magento2-cli~.
+
+*** Docker
+
+To run ~bin/magento~ in a container, set the Docker backends for the
+project in its ~.dir-locals.el~:
+
+#+begin_src emacs-lisp
+((nil . ((magento2-cli-run-function . magento2-cli-run-docker)
+         (magento2-cli-run-async-function . magento2-cli-run-docker-async)
+         (magento2-cli-docker-container . "php"))))
+#+end_src
+
+Commands run with ~docker exec~, and interactive ones with
+~docker exec -it~.  ~magento2-cli-executable-bin~ is then relative to the
+container's working directory.  These values are accepted from
+~.dir-locals.el~ without a prompt; any other backend function asks first.
+
+** Development
+
+| Command                        | Description                                         |
+|--------------------------------+-----------------------------------------------------|
+| ~make compile~                 | Byte-compile the package and tests; warnings fail   |
+| ~make lint~                    | checkdoc and package-lint (installed into ~.deps/~) |
+| ~make test~                    | Run the ERT tests in ~test/~                        |
+| ~make test SELECTOR='"cache"'~ | Run only the tests whose name matches ~cache~       |
+| ~make all~                     | compile, lint and test                              |
+
+Every target runs ~emacs -Q --batch~; set ~EMACS=...~ to use another Emacs.
+CI runs ~make compile lint test~ on Emacs 30.1, 31.1 and snapshot.
+
+Commit messages follow [[https://www.conventionalcommits.org/][Conventional Commits]].
 
 ** Copyright
 
