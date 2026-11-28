@@ -17,6 +17,7 @@
 
 ;;; Code:
 (require 'magento2-cli)
+(require 'cl-lib)
 (require 'ert)
 
 (defvar magento2-cli--test-dir (if load-file-name
@@ -187,5 +188,268 @@
   (let ((magento2-cli-docker-container nil))
     (should-error (magento2-cli-run-docker "cache:clean")
                   :type 'user-error)))
+
+;;; Helpers
+
+(defun magento2-cli-test--fixture-string ()
+  "Return the `bin/magento list --format=json' fixture as a string."
+  (magento2-cli-test--load-file-to-string
+   (expand-file-name "tests/fixtures/magento2-cli-output.json"
+                     magento2-cli--test-dir)))
+
+(defun magento2-cli-test--fixture-commands ()
+  "Return the public commands of the fixture, as the package sees them."
+  (seq-remove (lambda (cmd)
+                (string-prefix-p "_" (magento2-cli--aget 'name cmd)))
+              (magento2-cli--aget
+               'commands
+               (magento2-cli--parse-json-string
+                (magento2-cli-test--fixture-string)))))
+
+(defun magento2-cli-test--find-command (name)
+  "Return the fixture definition of command NAME."
+  (seq-find (lambda (cmd) (equal name (magento2-cli--aget 'name cmd)))
+            (magento2-cli-test--fixture-commands)))
+
+(defun magento2-cli-test--group-keys (groups)
+  "Return the key of every suffix in transient GROUPS."
+  (seq-mapcat (lambda (item)
+                (cond ((vectorp item)
+                       (magento2-cli-test--group-keys (append item nil)))
+                      ((and (consp item) (stringp (car item)))
+                       (list (car item)))))
+              groups))
+
+(defun magento2-cli-test--duplicates (keys)
+  "Return the elements of KEYS that occur more than once."
+  (seq-uniq (seq-filter (lambda (k) (> (seq-count (lambda (x) (equal x k)) keys) 1))
+                        keys)))
+
+(defun magento2-cli-test--group-spec-by-name (groups argument)
+  "Return the suffix spec in transient GROUPS whose third element is ARGUMENT."
+  (let (found)
+    (cl-labels ((walk (items)
+                  (dolist (item items)
+                    (cond ((vectorp item) (walk (append item nil)))
+                          ((and (consp item) (stringp (car item))
+                                (equal argument (nth 2 item)))
+                           (setq found item))))))
+      (walk groups))
+    found))
+
+;;; Cache (C1, C6)
+
+(ert-deftest magento2-cli-test--cache-round-trip ()
+  "Fetching saves the cache; the disk cache equals the memory cache."
+  (let* ((cache-dir (make-temp-file
+                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+         (project-root (file-name-as-directory cache-dir))
+         (magento2-cli-cache-directory (expand-file-name "cache/" cache-dir))
+         (magento2-cli--command-cache (make-hash-table :test 'equal))
+         (output (concat "PHP Notice: zażółć gęślą jaźń\n"
+                         (magento2-cli-test--fixture-string)))
+         (magento2-cli-run-function (lambda (&rest _) output)))
+    (unwind-protect
+        (let ((fetched (magento2-cli--fetch-and-cache-commands project-root)))
+          (should (vectorp fetched))
+          (should (equal fetched (gethash project-root magento2-cli--command-cache)))
+          (should (file-exists-p (magento2-cli--cache-file project-root)))
+          ;; A fresh session reads the same value from disk.
+          (clrhash magento2-cli--command-cache)
+          (let ((magento2-cli-run-function
+                 (lambda (&rest _) (error "Should use the disk cache"))))
+            (cl-letf (((symbol-function 'magento2-cli--find-magento-root)
+                       (lambda (_dir) project-root)))
+              (should (equal fetched (magento2-cli--get-commands-full))))))
+      (delete-directory cache-dir t))))
+
+(ert-deftest magento2-cli-test--cache-non-ascii ()
+  "The cache keeps non-ASCII text intact."
+  (let* ((cache-dir (make-temp-file
+                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+         (magento2-cli-cache-directory cache-dir)
+         (commands [((name . "foo:bar") (description . "Zażółć gęślą jaźń"))]))
+    (unwind-protect
+        (progn
+          (magento2-cli--save-cache "/project/" (append commands nil))
+          (should (equal commands (magento2-cli--load-cache "/project/"))))
+      (delete-directory cache-dir t))))
+
+(ert-deftest magento2-cli-test--load-cache-corrupt ()
+  "A corrupt cache file reads as no cache."
+  (let* ((cache-dir (make-temp-file
+                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+         (magento2-cli-cache-directory cache-dir))
+    (unwind-protect
+        (progn
+          (with-temp-file (magento2-cli--cache-file "/project/")
+            (insert "[{\"name\": "))
+          (should-not (magento2-cli--load-cache "/project/")))
+      (delete-directory cache-dir t))))
+
+(ert-deftest magento2-cli-test--get-commands-outside-project ()
+  "Outside a Magento project, the command list is a `user-error'."
+  (let ((magento2-cli--command-cache (make-hash-table :test 'equal))
+        (magento2-cli-run-function (lambda (&rest _) (error "Should not run"))))
+    (cl-letf (((symbol-function 'magento2-cli--find-magento-root)
+               (lambda (_dir) nil)))
+      (should-error (magento2-cli--get-commands-full) :type 'user-error)
+      (should (zerop (hash-table-count magento2-cli--command-cache))))))
+
+;;; Directory local variables (C2)
+
+(ert-deftest magento2-cli-test--safe-local-backends ()
+  "Only the built-in backends are safe as directory local values."
+  (should (safe-local-variable-p 'magento2-cli-run-function
+                                 'magento2-cli-run-local))
+  (should (safe-local-variable-p 'magento2-cli-run-function
+                                 'magento2-cli-run-docker))
+  (should-not (safe-local-variable-p 'magento2-cli-run-function 'load))
+  (should-not (safe-local-variable-p 'magento2-cli-run-function 'shell-command))
+  (should (safe-local-variable-p 'magento2-cli-run-async-function
+                                 'magento2-cli-run-local-async))
+  (should (safe-local-variable-p 'magento2-cli-run-async-function
+                                 'magento2-cli-run-docker-async))
+  (should-not (safe-local-variable-p 'magento2-cli-run-async-function
+                                     'delete-file)))
+
+;;; M-x magento2-cli (C3, C4)
+
+(ert-deftest magento2-cli-test--command-splits-arguments ()
+  "The argument string is split like a shell command line."
+  (let (called)
+    (cl-letf (((symbol-function 'magento2-cli--async-command-execute)
+               (lambda (&rest args) (setq called args))))
+      (magento2-cli "cache:clean" "config \"full page\"")
+      (should (equal '("cache:clean" "config" "full page") called))
+      (magento2-cli "cache:flush" "")
+      (should (equal '("cache:flush") called))
+      (magento2-cli "cache:flush")
+      (should (equal '("cache:flush") called)))))
+
+(ert-deftest magento2-cli-test--command-interactive-spec ()
+  "Called interactively, `magento2-cli' reads the command and its arguments."
+  (let (called)
+    (cl-letf (((symbol-function 'magento2-cli--completion-read-command)
+               (lambda () "cache:clean"))
+              ((symbol-function 'read-string)
+               (lambda (&rest _) "config full_page"))
+              ((symbol-function 'magento2-cli--async-command-execute)
+               (lambda (&rest args) (setq called args))))
+      (call-interactively #'magento2-cli)
+      (should (equal '("cache:clean" "config" "full_page") called)))))
+
+(ert-deftest magento2-cli-test--list-commands-uses-cache ()
+  "Completion candidates come from the command cache."
+  (let ((magento2-cli-run-function (lambda (&rest _) (error "Should not run"))))
+    (cl-letf (((symbol-function 'magento2-cli--get-commands-full)
+               (lambda () [((name . "cache:clean") (description . "Clean"))])))
+      (should (equal '(("cache:clean" :description "Clean"))
+                     (magento2-cli--list-commands))))))
+
+(ert-deftest magento2-cli-test--interactive-command-uses-docker ()
+  "Interactive commands run in the container with the docker backend."
+  (let ((magento2-cli-run-async-function #'magento2-cli-run-docker-async)
+        (magento2-cli-docker-container "web")
+        called)
+    (cl-letf (((symbol-function 'compilation-start)
+               (lambda (&rest args) (setq called args) nil)))
+      (magento2-cli "admin:user:create" "--admin-user=foo")
+      (should (string-prefix-p "docker exec -i -t web " (car called)))
+      (should (string-match-p "admin" (car called)))
+      (should-not (string-match-p "no-interaction" (car called)))
+      (should (eq t (nth 1 called))))))
+
+;;; Output buffer (C5)
+
+(ert-deftest magento2-cli-test--async-keeps-compile-command ()
+  "Running a command leaves `compile-command' alone."
+  (let ((compile-command "make -k ")
+        (magento2-cli-docker-container "web")
+        called)
+    (cl-letf (((symbol-function 'compilation-start)
+               (lambda (&rest args) (setq called args) nil))
+              ((symbol-function 'magento2-cli--direnv-wrap)
+               (lambda (program args) (cons program args))))
+      (magento2-cli-run-local-async "cache:clean")
+      (should (equal "make -k " compile-command))
+      (should (string-match-p "bin/magento" (car called)))
+      (should (equal "*magento2-cli*" (funcall (nth 2 called) 'compilation-mode)))
+      (magento2-cli-run-docker-async "cache:clean")
+      (should (equal "make -k " compile-command))
+      (magento2-cli-run-local-interactive "admin:user:create")
+      (should (equal "make -k " compile-command))
+      (should (eq t (nth 1 called))))))
+
+;;; Transient keys (C7)
+
+(ert-deftest magento2-cli-test--generate-key-never-repeats ()
+  "Keys stay unique even when the name's own letters are taken."
+  (let ((used '())
+        (keys '()))
+    (dotimes (_ 40)
+      (let ((result (magento2-cli--generate-key "ab" used)))
+        (push (car result) keys)
+        (setq used (cdr result))))
+    (should-not (magento2-cli-test--duplicates keys)))
+  ;; With prefixes, more keys than letters and digits are available.
+  (let ((used '())
+        (keys '()))
+    (dotimes (_ 100)
+      (let ((result (magento2-cli--generate-key
+                     "format" used magento2-cli--infix-key-prefixes)))
+        (push (car result) keys)
+        (setq used (cdr result))))
+    (should (equal "-f" (car (last keys))))
+    (should (member "=f" keys))
+    (should-not (magento2-cli-test--duplicates keys))))
+
+(ert-deftest magento2-cli-test--command-transient-keys-unique ()
+  "Every command transient of the fixture has unique keys."
+  (let ((commands (magento2-cli-test--fixture-commands)))
+    (should (> (length commands) 100))
+    (seq-doseq (cmd commands)
+      (let ((keys (magento2-cli-test--group-keys
+                   (magento2-cli--command-transient-groups cmd))))
+        (should (equal (list (magento2-cli--aget 'name cmd) nil)
+                       (list (magento2-cli--aget 'name cmd)
+                             (magento2-cli-test--duplicates keys))))))))
+
+(ert-deftest magento2-cli-test--namespace-transient-keys-unique ()
+  "The namespace menu has unique keys."
+  (cl-letf (((symbol-function 'magento2-cli--get-commands-full)
+             (lambda () (vconcat (magento2-cli-test--fixture-commands)))))
+    (let ((keys (append '("r" "q")
+                        (mapcar #'car (magento2-cli--build-namespace-suffixes)))))
+      (should-not (magento2-cli-test--duplicates keys)))))
+
+;;; Defaults (C8)
+
+(ert-deftest magento2-cli-test--defaults-shown-not-set ()
+  "Defaults appear in descriptions and are never pre-set."
+  (let* ((groups (magento2-cli--command-transient-groups
+                  (magento2-cli-test--find-command "setup:static-content:deploy")))
+         (theme (magento2-cli-test--group-spec-by-name groups "--theme")))
+    (should theme)
+    (should-not (plist-member (nthcdr 3 theme) :init-value))
+    (should (string-match-p "(default: all)" (nth 1 theme))))
+  (dolist (cmd (magento2-cli-test--fixture-commands))
+    (let ((groups (magento2-cli--command-transient-groups cmd)))
+      (should-not (string-search ":init-value" (format "%S" groups))))))
+
+(ert-deftest magento2-cli-test--false-flags ()
+  "JSON false in `accept_value' and `is_required' counts as false."
+  (let* ((groups (magento2-cli--command-transient-groups
+                  (magento2-cli-test--find-command "cache:clean")))
+         (types (magento2-cli-test--group-spec-by-name groups "<types>")))
+    (should types)
+    (should-not (string-prefix-p "[required]" (nth 1 types))))
+  (let* ((groups (magento2-cli--command-transient-groups
+                  (magento2-cli-test--find-command "help")))
+         (raw (magento2-cli-test--group-spec-by-name groups "--raw"))
+         (fmt (magento2-cli-test--group-spec-by-name groups "--format")))
+    (should (eq 'transient-switch (plist-get (nthcdr 3 raw) :class)))
+    (should (eq 'transient-option (plist-get (nthcdr 3 fmt) :class)))
+    (should (string-match-p "(default: txt)" (nth 1 fmt)))))
 
 ;;; magento2-cli-test.el ends here

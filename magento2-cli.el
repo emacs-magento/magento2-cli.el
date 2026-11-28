@@ -102,24 +102,45 @@ Set per-project via `.dir-locals.el'.")
     (expand-file-name (concat hash ".json") magento2-cli-cache-directory)))
 
 (defun magento2-cli--load-cache (project-root)
-  "Load cached commands for PROJECT-ROOT from disk."
+  "Load cached commands for PROJECT-ROOT from disk.
+Return a vector of command definitions, or nil when there is no
+readable cache file."
   (let ((cache-file (magento2-cli--cache-file project-root)))
     (when (file-exists-p cache-file)
       (with-temp-buffer
-        (insert-file-contents cache-file)
+        (let ((coding-system-for-read 'utf-8))
+          (insert-file-contents cache-file))
         (goto-char (point-min))
-        (json-parse-buffer :object-type 'alist :array-type 'array)))))
+        ;; A truncated or corrupt cache is refetched rather than fatal.
+        (condition-case nil
+            (let ((commands (json-parse-buffer :object-type 'alist
+                                               :array-type 'array)))
+              (and (vectorp commands) commands))
+          (json-error nil))))))
 
 (defun magento2-cli--save-cache (project-root commands)
-  "Save COMMANDS to cache file for PROJECT-ROOT."
-  (let ((cache-file (magento2-cli--cache-file project-root)))
+  "Save COMMANDS to cache file for PROJECT-ROOT.
+COMMANDS is a sequence of command definition alists."
+  (let ((cache-file (magento2-cli--cache-file project-root))
+        (coding-system-for-write 'utf-8-unix))
     (make-directory (file-name-directory cache-file) t)
     (with-temp-file cache-file
-      (insert (json-serialize commands)))))
+      ;; `json-serialize' would read a list as an object, so write the
+      ;; commands as a JSON array.
+      (json-insert (vconcat commands)))))
+
+(defun magento2-cli--require-magento-root ()
+  "Return the Magento root of `default-directory'.
+Signal a `user-error' when `default-directory' is not inside one."
+  (let ((root (magento2-cli--find-magento-root default-directory)))
+    (unless root
+      (user-error "Not in a Magento project"))
+    (file-name-as-directory (expand-file-name root))))
 
 (defun magento2-cli--get-commands-full ()
-  "Get full command definitions for current project, using cache if available."
-  (let* ((project-root (magento2-cli--find-magento-root default-directory))
+  "Get full command definitions for current project, using cache if available.
+Return a vector of command definition alists."
+  (let* ((project-root (magento2-cli--require-magento-root))
          (cached (gethash project-root magento2-cli--command-cache)))
     (or cached
         (let ((disk-cache (magento2-cli--load-cache project-root)))
@@ -134,11 +155,13 @@ Set per-project via `.dir-locals.el'.")
          (output (magento2-cli--command-execute "list" "--format=json"))
          (parsed (magento2-cli--parse-json-string output))
          (commands (magento2-cli--aget 'commands parsed)))
-    (let ((filtered (seq-filter
-                     (lambda (cmd)
-                       (let ((name (magento2-cli--aget 'name cmd)))
-                         (and name (not (string-prefix-p "_" name)))))
-                     commands)))
+    ;; A vector, like the disk cache, so both caches hold the same type.
+    (let ((filtered (vconcat
+                     (seq-filter
+                      (lambda (cmd)
+                        (let ((name (magento2-cli--aget 'name cmd)))
+                          (and name (not (string-prefix-p "_" name)))))
+                      commands))))
       (puthash project-root filtered magento2-cli--command-cache)
       (magento2-cli--save-cache project-root filtered)
       filtered)))
@@ -147,9 +170,7 @@ Set per-project via `.dir-locals.el'.")
 (defun magento2-cli-refresh-commands ()
   "Refresh command cache for current project."
   (interactive)
-  (let ((project-root (magento2-cli--find-magento-root default-directory)))
-    (unless project-root
-      (user-error "Not in a Magento project"))
+  (let ((project-root (magento2-cli--require-magento-root)))
     (remhash project-root magento2-cli--command-cache)
     (let ((cache-file (magento2-cli--cache-file project-root)))
       (when (file-exists-p cache-file)
@@ -191,7 +212,7 @@ Skips any non-JSON output (warnings, notices) before the JSON object."
 
 (defun magento2-cli--find-envrc-dir ()
   "Find directory containing .envrc at or above the Magento root."
-  (when-let ((root (magento2-cli--project-directory)))
+  (when-let* ((root (magento2-cli--project-directory)))
     (locate-dominating-file root ".envrc")))
 
 (defun magento2-cli--envrc-extra-env ()
@@ -223,6 +244,17 @@ Returns a cons of (program . args)."
 (defun magento2-cli--shell-command (program args)
   "Build a shell command string from PROGRAM and ARGS list."
   (mapconcat #'shell-quote-argument (cons program args) " "))
+
+(defun magento2-cli--compilation-buffer-name (_mode)
+  "Return the name of the `bin/magento' output buffer."
+  "*magento2-cli*")
+
+(defun magento2-cli--compile (command &optional comint)
+  "Run shell COMMAND in the `bin/magento' output buffer.
+With COMINT non-nil, run it in `comint-mode' so it can read input.
+Unlike `compile', this leaves `compile-command' and the
+*compilation* buffer alone."
+  (compilation-start command comint #'magento2-cli--compilation-buffer-name))
 
 (defvar magento2-cli-run-function #'magento2-cli-run-local
   "Function to execute a magento command synchronously.
@@ -259,7 +291,19 @@ Propagates envrc environment via `compilation-environment'."
          (full-args (append (list command "--no-interaction") args))
          (wrapped (magento2-cli--direnv-wrap
                    magento2-cli-executable-bin full-args)))
-    (compile (magento2-cli--shell-command (car wrapped) (cdr wrapped)))))
+    (magento2-cli--compile
+     (magento2-cli--shell-command (car wrapped) (cdr wrapped)))))
+
+(defun magento2-cli-run-local-interactive (command &rest args)
+  "Run magento COMMAND with ARGS locally in an interactive buffer.
+The command can read input, so `--no-interaction' is not passed."
+  (let* ((default-directory (magento2-cli--project-directory))
+         (compilation-environment (magento2-cli--envrc-extra-env))
+         (wrapped (magento2-cli--direnv-wrap
+                   magento2-cli-executable-bin (cons command args))))
+    (magento2-cli--compile
+     (magento2-cli--shell-command (car wrapped) (cdr wrapped))
+     t)))
 
 (defun magento2-cli-run-docker (command &rest args)
   "Run magento COMMAND with ARGS inside `magento2-cli-docker-container'."
@@ -279,45 +323,90 @@ Propagates envrc environment via `compilation-environment'."
   "Run magento COMMAND with ARGS inside docker container asynchronously."
   (unless magento2-cli-docker-container
     (user-error "`magento2-cli-docker-container' is not set"))
-  (compile (magento2-cli--shell-command
-            "docker"
-            (append (list "exec" magento2-cli-docker-container
-                          magento2-cli-executable-bin
-                          command "--no-interaction")
-                    args))))
+  (magento2-cli--compile
+   (magento2-cli--shell-command
+    "docker"
+    (append (list "exec" magento2-cli-docker-container
+                  magento2-cli-executable-bin
+                  command "--no-interaction")
+            args))))
+
+(defun magento2-cli-run-docker-interactive (command &rest args)
+  "Run magento COMMAND with ARGS inside the docker container interactively.
+The command gets a terminal and can read input, so
+`--no-interaction' is not passed."
+  (unless magento2-cli-docker-container
+    (user-error "`magento2-cli-docker-container' is not set"))
+  (magento2-cli--compile
+   (magento2-cli--shell-command
+    "docker"
+    (append (list "exec" "-i" "-t" magento2-cli-docker-container
+                  magento2-cli-executable-bin command)
+            args))
+   t))
 
 (defun magento2-cli--command-execute (command &rest args)
-  "Execute magento COMMAND with ARGS synchronously via `magento2-cli-run-function'."
+  "Execute magento COMMAND with ARGS synchronously.
+Dispatch through `magento2-cli-run-function'."
   (apply magento2-cli-run-function command args))
 
 (defun magento2-cli--async-command-execute (command &rest args)
-  "Execute magento COMMAND with ARGS asynchronously via `magento2-cli-run-async-function'."
+  "Execute magento COMMAND with ARGS asynchronously.
+Dispatch through `magento2-cli-run-async-function'."
   (apply magento2-cli-run-async-function command args))
 
+(defun magento2-cli--interactive-command-execute (command &rest args)
+  "Execute magento COMMAND with ARGS in an interactive buffer.
+Run it in the docker container when `magento2-cli-run-async-function'
+is `magento2-cli-run-docker-async', and locally otherwise."
+  (apply (if (eq magento2-cli-run-async-function
+                 #'magento2-cli-run-docker-async)
+             #'magento2-cli-run-docker-interactive
+           #'magento2-cli-run-local-interactive)
+         command args))
+
+(defun magento2-cli--safe-run-function-p (value)
+  "Return non-nil if VALUE is a known synchronous backend.
+Used as the `safe-local-variable' predicate of
+`magento2-cli-run-function'; any other function in a
+`.dir-locals.el' file must be confirmed by the user."
+  (and (memq value '(magento2-cli-run-local magento2-cli-run-docker)) t))
+
+(defun magento2-cli--safe-run-async-function-p (value)
+  "Return non-nil if VALUE is a known asynchronous backend.
+Used as the `safe-local-variable' predicate of
+`magento2-cli-run-async-function'."
+  (and (memq value '(magento2-cli-run-local-async
+                     magento2-cli-run-docker-async))
+       t))
+
 ;; Safe local variable declarations for .dir-locals.el usage
-(put 'magento2-cli-run-function 'safe-local-variable #'symbolp)
-(put 'magento2-cli-run-async-function 'safe-local-variable #'symbolp)
+(put 'magento2-cli-run-function 'safe-local-variable
+     #'magento2-cli--safe-run-function-p)
+(put 'magento2-cli-run-async-function 'safe-local-variable
+     #'magento2-cli--safe-run-async-function-p)
 (put 'magento2-cli-docker-container 'safe-local-variable #'string-or-null-p)
 
 (defun magento2-cli--list-commands ()
-  "List `bin/magento' commands."
-  (let ((output (magento2-cli--command-execute "list" "--format=json")))
-    (delq nil
-          (seq-map (lambda (command)
-                     (let ((name (magento2-cli--aget 'name command)))
-                       (when (and name (not (string-prefix-p "_" name)))
-                         (list name :description (magento2-cli--aget 'description command)))))
-                   (magento2-cli--aget 'commands (magento2-cli--parse-json-string output))))))
+  "List `bin/magento' commands of the current project.
+Use the command cache, see `magento2-cli--get-commands-full'.
+Return a list of (NAME :description DESCRIPTION)."
+  (seq-map (lambda (command)
+             (list (magento2-cli--aget 'name command)
+                   :description (magento2-cli--aget 'description command)))
+           (magento2-cli--get-commands-full)))
 
 (defun magento2-cli--completion-read-command ()
   "Completing read `bin/magento' command."
   (let* ((commands (magento2-cli--list-commands))
          (prompt "Magento 2 command: "))
-    (if (fboundp 'consult--read)
+    (if (and commands (fboundp 'consult--read))
         (let* ((max (seq-max (seq-map (lambda (cand) (length (car cand))) commands)))
                (align (propertize " " 'display `(space :align-to (+ left ,max 4))))
                (annotator (lambda (cand)
-                            (when-let (description (plist-get (cdr-safe (assoc-string cand commands)) :description))
+                            (when-let* ((description
+                                         (plist-get (cdr-safe (assoc-string cand commands))
+                                                    :description)))
                               (concat align description)))))
           (consult--read commands
                          :prompt prompt
@@ -353,79 +442,99 @@ Returns alist of (namespace . commands-list)."
 
 ;;; Transient Key Generation
 
-(defun magento2-cli--generate-key (name used-keys)
+(defconst magento2-cli--infix-key-prefixes '("-" "=" "+")
+  "Key prefixes for the infixes of a command transient.
+Options use the transient convention of keys like \"-f\"; a command
+with more options than letters and digits continues with \"=f\".")
+
+(defun magento2-cli--generate-key (name used-keys &optional prefixes)
   "Generate a unique key for NAME avoiding USED-KEYS.
+Try the letters and digits of NAME, then their upper case
+versions, then any other letter or digit, each after the first of
+PREFIXES, then after the next one.  PREFIXES defaults to the
+empty prefix.  Signal an error when every candidate is taken.
 Returns a cons of (key . updated-used-keys)."
-  (let ((key nil)
-        (name-lower (downcase name)))
-    ;; Try first letter
+  (let* ((chars (seq-filter (lambda (c) (or (<= ?a c ?z) (<= ?0 c ?9)))
+                            (downcase name)))
+         (singles (append (mapcar #'string chars)
+                          (mapcar (lambda (c) (string (upcase c))) chars)
+                          (mapcar #'string (number-sequence ?a ?z))
+                          (mapcar #'string (number-sequence ?A ?Z))
+                          (mapcar #'string (number-sequence ?0 ?9))))
+         (key (seq-some (lambda (prefix)
+                          (seq-find (lambda (k) (not (member k used-keys)))
+                                    (mapcar (lambda (s) (concat prefix s))
+                                            singles)))
+                        (or prefixes '("")))))
     (unless key
-      (let ((first (substring name-lower 0 1)))
-        (unless (member first used-keys)
-          (setq key first))))
-    ;; Try other letters in name
-    (unless key
-      (let ((i 1))
-        (while (and (not key) (< i (length name-lower)))
-          (let ((char (substring name-lower i (1+ i))))
-            (unless (or (string= char ":")
-                        (string= char "-")
-                        (member char used-keys))
-              (setq key char)))
-          (setq i (1+ i)))))
-    ;; Fallback to numbers
-    (unless key
-      (let ((n 0))
-        (while (and (not key) (< n 10))
-          (let ((num-key (number-to-string n)))
-            (unless (member num-key used-keys)
-              (setq key num-key)))
-          (setq n (1+ n)))))
-    (cons (or key "?") (cons (or key "?") used-keys))))
+      (error "No free transient key left for %s" name))
+    (cons key (cons key used-keys))))
+
+(defun magento2-cli--format-default (default)
+  "Return DEFAULT, a JSON default value, as a string for display.
+Return nil when DEFAULT means \"no default\"."
+  (pcase default
+    ((or 'nil :null :false) nil)
+    ('t "true")
+    ((pred vectorp)
+     (and (> (length default) 0)
+          (mapconcat (lambda (v) (format "%s" v)) default ", ")))
+    ((pred stringp) (and (not (string-empty-p default)) default))
+    (_ (format "%s" default))))
+
+(defun magento2-cli--describe-with-default (description default)
+  "Return DESCRIPTION followed by DEFAULT, if there is one.
+DEFAULT is a JSON default value, see `magento2-cli--format-default'."
+  (let ((default-str (magento2-cli--format-default default)))
+    (if default-str
+        (format "%s (default: %s)" description default-str)
+      description)))
 
 ;;; Transient Infix Creation
 
-(defun magento2-cli--make-option-infix (_opt-key opt-def used-keys)
+;; Defaults are only shown, never pre-set: `bin/magento' applies its own
+;; defaults, and some (such as arrays) have no command line form.
+
+(defun magento2-cli--make-option-infix (opt-def used-keys)
   "Create transient infix spec for option OPT-DEF.
-USED-KEYS tracks already assigned keys."
+USED-KEYS tracks already assigned keys.
+Return a cons of (SPEC . UPDATED-USED-KEYS)."
   (let* ((name (magento2-cli--aget 'name opt-def))
          (shortcut (magento2-cli--aget 'shortcut opt-def))
          (description (or (magento2-cli--aget 'description opt-def) name))
-         (accept-value (magento2-cli--aget 'accept_value opt-def))
-         (default (magento2-cli--aget 'default opt-def))
+         (accept-value (eq (magento2-cli--aget 'accept_value opt-def) t))
          (key-result (magento2-cli--generate-key
-                      (or (and shortcut (not (string-empty-p shortcut))
-                               (replace-regexp-in-string "^-+" "" shortcut))
-                          (replace-regexp-in-string "^--" "" name))
-                      used-keys))
-         (key (car key-result))
-         (default-str (when (and default (not (eq default :false)) (not (eq default :null)))
-                        (format "%s" default))))
-    (if accept-value
-        ;; Option with value - use transient-option format
-        `(,key ,description ,name
-               :class transient-option
-               :argument ,(concat name "=")
-               :init-value (lambda (obj) (oset obj value ,default-str)))
-      ;; Boolean switch
-      `(,key ,description ,name :class transient-switch :argument ,name))))
+                      (if (and (stringp shortcut) (not (string-empty-p shortcut)))
+                          (replace-regexp-in-string "^-+" "" shortcut)
+                        (replace-regexp-in-string "^--" "" name))
+                      used-keys magento2-cli--infix-key-prefixes))
+         (key (car key-result)))
+    (cons (if accept-value
+              `(,key ,(magento2-cli--describe-with-default
+                       description (magento2-cli--aget 'default opt-def))
+                     ,name
+                     :class transient-option
+                     :argument ,(concat name "="))
+            `(,key ,description ,name :class transient-switch :argument ,name))
+          (cdr key-result))))
 
-(defun magento2-cli--make-argument-infix (_arg-key arg-def used-keys)
+(defun magento2-cli--make-argument-infix (arg-def used-keys)
   "Create transient infix spec for argument ARG-DEF.
-USED-KEYS tracks already assigned keys."
+USED-KEYS tracks already assigned keys.
+Return a cons of (SPEC . UPDATED-USED-KEYS)."
   (let* ((name (magento2-cli--aget 'name arg-def))
          (description (magento2-cli--aget 'description arg-def))
-         (is-required (magento2-cli--aget 'is_required arg-def))
-         (default (magento2-cli--aget 'default arg-def))
-         (key-result (magento2-cli--generate-key name used-keys))
+         (is-required (eq (magento2-cli--aget 'is_required arg-def) t))
+         (key-result (magento2-cli--generate-key
+                      name used-keys magento2-cli--infix-key-prefixes))
          (key (car key-result))
-         (desc (concat (if is-required "[required] " "") (or description name)))
-         (default-str (when (and default (not (eq default :false)) (not (eq default :null)))
-                        (format "%s" default))))
-    `(,key ,desc ,(concat "<" name ">")
-           :class transient-option
-           :argument ,(concat "<" name ">=")
-           :init-value (lambda (obj) (oset obj value ,default-str)))))
+         (desc (magento2-cli--describe-with-default
+                (concat (if is-required "[required] " "") (or description name))
+                (magento2-cli--aget 'default arg-def))))
+    (cons `(,key ,desc ,(concat "<" name ">")
+                 :class transient-option
+                 :argument ,(concat "<" name ">="))
+          (cdr key-result))))
 
 ;;; Transient Command Execution
 
@@ -465,13 +574,8 @@ USED-KEYS tracks already assigned keys."
 
 (defun magento2-cli--transient-execute-interactive (command-name)
   "Execute COMMAND-NAME in interactive (comint) mode."
-  (let* ((args (magento2-cli--build-command-args))
-         (default-directory (magento2-cli--project-directory))
-         (compilation-environment (magento2-cli--envrc-extra-env))
-         (wrapped (magento2-cli--direnv-wrap
-                   magento2-cli-executable-bin
-                   (cons command-name args))))
-    (compile (magento2-cli--shell-command (car wrapped) (cdr wrapped)) t)))
+  (apply #'magento2-cli--interactive-command-execute
+         command-name (magento2-cli--build-command-args)))
 
 ;;; Dynamic Transient Definition
 
@@ -483,72 +587,61 @@ USED-KEYS tracks already assigned keys."
                     (not (member (if (symbolp key) (symbol-name key) key) global))))
                 options)))
 
+(defun magento2-cli--definition-entries (entries)
+  "Return the argument or option ENTRIES of a command definition.
+ENTRIES is a JSON object parsed as an alist of (KEY . DEFINITION),
+or a vector, which is how PHP encodes an empty object.  Return a
+list of definition alists, each with a `name' entry."
+  (if (vectorp entries)
+      (seq-filter #'consp entries)
+    (mapcar (lambda (pair)
+              (let ((def (cdr pair)))
+                (if (magento2-cli--aget 'name def)
+                    def
+                  (cons (cons 'name (format "%s" (car pair))) def))))
+            entries)))
+
+(defun magento2-cli--command-transient-groups (cmd-def)
+  "Return the transient groups for command CMD-DEF.
+Every key in the groups is unique."
+  (let* ((name (magento2-cli--aget 'name cmd-def))
+         (definition (magento2-cli--aget 'definition cmd-def))
+         (used-keys '("q" "!" "RET"))
+         (arg-infixes '())
+         (opt-infixes '()))
+    (dolist (arg-def (magento2-cli--definition-entries
+                      (magento2-cli--aget 'arguments definition)))
+      (let ((result (magento2-cli--make-argument-infix arg-def used-keys)))
+        (push (car result) arg-infixes)
+        (setq used-keys (cdr result))))
+    (dolist (opt-def (magento2-cli--definition-entries
+                      (magento2-cli--filter-global-options
+                       (magento2-cli--aget 'options definition))))
+      (let ((result (magento2-cli--make-option-infix opt-def used-keys)))
+        (push (car result) opt-infixes)
+        (setq used-keys (cdr result))))
+    `(,@(when arg-infixes
+          `(["Arguments" ,@(nreverse arg-infixes)]))
+      ,@(when opt-infixes
+          `(["Options" ,@(nreverse opt-infixes)]))
+      [["Execute"
+        ("RET" "Run" (lambda () (interactive)
+                       (magento2-cli--transient-execute ,name)))
+        ("!" "Run (interactive)" (lambda () (interactive)
+                                   (magento2-cli--transient-execute-interactive ,name)))
+        ("q" "Quit" transient-quit-one)]])))
+
 (defun magento2-cli--define-command-transient (cmd-def)
   "Define and invoke a transient for command CMD-DEF."
   (let* ((name (magento2-cli--aget 'name cmd-def))
          (description (magento2-cli--aget 'description cmd-def))
-         (definition (magento2-cli--aget 'definition cmd-def))
-         (arguments (magento2-cli--aget 'arguments definition))
-         (options (magento2-cli--filter-global-options
-                   (magento2-cli--aget 'options definition)))
-         (used-keys '("q" "!" "RET"))
-         (arg-infixes '())
-         (opt-infixes '()))
-    ;; Build argument infixes
-    (when (and arguments (not (and (vectorp arguments) (zerop (length arguments)))))
-      (if (vectorp arguments)
-          (seq-do (lambda (arg)
-                    (let* ((arg-alist (if (listp arg) arg
-                                        (list (cons 'name (symbol-name arg)))))
-                           (arg-name (magento2-cli--aget 'name arg-alist))
-                           (infix (magento2-cli--make-argument-infix
-                                   arg-name arg-alist used-keys)))
-                      (when arg-name
-                        (push (car (cdr (magento2-cli--generate-key arg-name used-keys)))
-                              used-keys)
-                        (push infix arg-infixes))))
-                  arguments)
-        ;; Handle alist format (keys might be symbols or strings)
-        (dolist (arg-pair arguments)
-          (let* ((arg-key (car arg-pair))
-                 (arg-def (cdr arg-pair))
-                 (arg-name (or (magento2-cli--aget 'name arg-def)
-                               (if (symbolp arg-key) (symbol-name arg-key) arg-key)))
-                 (infix (magento2-cli--make-argument-infix arg-key arg-def used-keys)))
-            (when arg-name
-              (push (car (cdr (magento2-cli--generate-key arg-name used-keys)))
-                    used-keys)
-              (push infix arg-infixes))))))
-    ;; Build option infixes
-    (dolist (opt-pair options)
-      (let* ((opt-key (car opt-pair))
-             (opt-def (cdr opt-pair))
-             (opt-name (or (magento2-cli--aget 'name opt-def)
-                           (if (symbolp opt-key) (symbol-name opt-key) opt-key)))
-             (infix (magento2-cli--make-option-infix opt-key opt-def used-keys)))
-        (when opt-name
-          (push (car (cdr (magento2-cli--generate-key
-                           (replace-regexp-in-string "^--" "" opt-name) used-keys)))
-                used-keys)
-          (push infix opt-infixes))))
-    ;; Create transient dynamically
-    (let ((prefix-sym (intern (concat "magento2-cli-cmd--" (replace-regexp-in-string ":" "-" name)))))
-      (eval
-       `(transient-define-prefix ,prefix-sym ()
-          ,(format "%s\n\n%s" name description)
-          ,@(when arg-infixes
-              `([,(format "Arguments")
-                 ,@(nreverse arg-infixes)]))
-          ,@(when opt-infixes
-              `([,(format "Options")
-                 ,@(nreverse opt-infixes)]))
-          [["Execute"
-            ("RET" "Run" (lambda () (interactive)
-                           (magento2-cli--transient-execute ,name)))
-            ("!" "Run (interactive)" (lambda () (interactive)
-                                       (magento2-cli--transient-execute-interactive ,name)))
-            ("q" "Quit" transient-quit-one)]]))
-      (funcall prefix-sym))))
+         (prefix-sym (intern (concat "magento2-cli-cmd--"
+                                     (replace-regexp-in-string ":" "-" name)))))
+    (eval
+     `(transient-define-prefix ,prefix-sym ()
+        ,(format "%s\n\n%s" name description)
+        ,@(magento2-cli--command-transient-groups cmd-def)))
+    (funcall prefix-sym)))
 
 ;;; Namespace Transient
 
@@ -632,25 +725,21 @@ USED-KEYS tracks already assigned keys."
 ;;; API
 
 ;;;###autoload
-(defun magento2-cli (&optional command option)
-  "Execute `bin/magento' COMMAND with OPTION arguments."
-  (interactive "p")
-  (when (called-interactively-p 'interactive)
-    (setq command (magento2-cli--completion-read-command))
-    (setq option (read-string (format "Input `magento2 %s' argument: " command))))
-  (unless command
-    (error "An argument COMMAND is required"))
-  (let ((args (if (and option (not (string-empty-p option)))
-                  (list option)
-                nil)))
-    (if (member command magento2-cli-interactive-commands)
-        (let* ((default-directory (magento2-cli--project-directory))
-               (compilation-environment (magento2-cli--envrc-extra-env))
-               (wrapped (magento2-cli--direnv-wrap
-                         magento2-cli-executable-bin
-                         (cons command args))))
-          (compile (magento2-cli--shell-command (car wrapped) (cdr wrapped)) t))
-      (apply #'magento2-cli--async-command-execute command args))))
+(defun magento2-cli (command &optional arguments)
+  "Execute `bin/magento' COMMAND with ARGUMENTS.
+ARGUMENTS is a string that is split into separate arguments the
+way a shell would, so quote an argument that contains spaces.
+Commands in `magento2-cli-interactive-commands' run in an
+interactive buffer."
+  (interactive
+   (let ((command (magento2-cli--completion-read-command)))
+     (list command
+           (read-string (format "Arguments for `bin/magento %s': " command)))))
+  (let ((args (and arguments (split-string-shell-command arguments))))
+    (apply (if (member command magento2-cli-interactive-commands)
+               #'magento2-cli--interactive-command-execute
+             #'magento2-cli--async-command-execute)
+           command args)))
 
 (provide 'magento2-cli)
 ;;; magento2-cli.el ends here
