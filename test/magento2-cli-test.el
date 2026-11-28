@@ -538,4 +538,31 @@
       (magento2-cli--transient-execute "config:sensitive:set")
       (should (equal '(interactive "config:sensitive:set" "--interactive") called)))))
 
+(ert-deftest magento2-cli-test--process-output ()
+  "Standard error stays out of the output, and failures report it."
+  (should (equal "{\"a\":1}\n"
+                 (magento2-cli--process-output
+                  "list" "sh" '("-c" "echo banner >&2; echo '{\"a\":1}'"))))
+  (let ((err (should-error (magento2-cli--process-output
+                            "no:such" "sh"
+                            '("-c" "echo noise; echo 'Command not found' >&2; exit 1")))))
+    (should (string-match-p "no:such. failed (1): Command not found"
+                            (cadr err))))
+  ;; With nothing on standard error, show the end of standard output.
+  (let ((err (should-error (magento2-cli--process-output
+                            "list" "sh" '("-c" "echo 'Error from stdout'; exit 2")))))
+    (should (string-match-p "failed (2): Error from stdout" (cadr err)))))
+
+(ert-deftest magento2-cli-test--docker-run-uses-process-output ()
+  "The synchronous docker backend runs `docker exec' through the helper."
+  (let ((magento2-cli-docker-container "web")
+        called)
+    (cl-letf (((symbol-function 'magento2-cli--process-output)
+               (lambda (&rest args) (setq called args) "out")))
+      (should (equal "out" (magento2-cli-run-docker "list" "--format=json")))
+      (should (equal '("list" "docker"
+                       ("exec" "web" "bin/magento" "list" "--no-interaction"
+                        "--format=json"))
+                     called)))))
+
 ;;; magento2-cli-test.el ends here

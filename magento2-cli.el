@@ -302,20 +302,31 @@ Falls back to direnv CLI when envrc is not active but .envrc exists."
   (let* ((default-directory (magento2-cli--project-directory))
          (executable (expand-file-name magento2-cli-executable-bin))
          (full-args (append (list command "--no-interaction") args))
-         (wrapped (magento2-cli--direnv-wrap executable full-args))
-         (buf (generate-new-buffer " *magento2-cli*"))
-         (stderr-file (make-temp-file "magento2-cli-stderr")))
+         (wrapped (magento2-cli--direnv-wrap executable full-args)))
+    (magento2-cli--process-output command (car wrapped) (cdr wrapped))))
+
+(defun magento2-cli--process-output (command program args)
+  "Run PROGRAM with ARGS and return its standard output.
+COMMAND is the `bin/magento' command being run, for the error
+message.  Standard error is kept out of the output.  If PROGRAM
+exits with a non-zero status, signal an error that ends with the
+last lines of standard error, or of standard output when standard
+error is empty."
+  (let ((buf (generate-new-buffer " *magento2-cli*"))
+        (stderr-file (make-temp-file "magento2-cli-stderr")))
     (unwind-protect
-        (let ((status (apply #'process-file (car wrapped) nil
-                             (list buf stderr-file) nil (cdr wrapped))))
+        (let ((status (apply #'process-file program nil
+                             (list buf stderr-file) nil args))
+              (stdout (with-current-buffer buf (buffer-string))))
           (unless (eql status 0)
-            (error "`%s %s' failed (%s): %s"
-                   magento2-cli-executable-bin command status
-                   (magento2-cli--output-tail
-                    (with-temp-buffer
-                      (insert-file-contents stderr-file)
-                      (buffer-string)))))
-          (with-current-buffer buf (buffer-string)))
+            (let ((stderr (with-temp-buffer
+                            (insert-file-contents stderr-file)
+                            (buffer-string))))
+              (error "`%s %s' failed (%s): %s"
+                     magento2-cli-executable-bin command status
+                     (magento2-cli--output-tail
+                      (if (string-blank-p stderr) stdout stderr)))))
+          stdout)
       (kill-buffer buf)
       (delete-file stderr-file))))
 
@@ -350,15 +361,11 @@ The command can read input, so `--no-interaction' is not passed."
   "Run magento COMMAND with ARGS inside `magento2-cli-docker-container'."
   (unless magento2-cli-docker-container
     (user-error "`magento2-cli-docker-container' is not set"))
-  (let ((buf (generate-new-buffer " *magento2-cli*")))
-    (unwind-protect
-        (progn
-          (apply #'process-file "docker" nil buf nil
-                 "exec" magento2-cli-docker-container
-                 magento2-cli-executable-bin
-                 command "--no-interaction" args)
-          (with-current-buffer buf (buffer-string)))
-      (kill-buffer buf))))
+  (magento2-cli--process-output
+   command "docker"
+   (append (list "exec" magento2-cli-docker-container
+                 magento2-cli-executable-bin command "--no-interaction")
+           args)))
 
 (defun magento2-cli-run-docker-async (command &rest args)
   "Run magento COMMAND with ARGS inside docker container asynchronously."
