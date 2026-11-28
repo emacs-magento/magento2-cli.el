@@ -97,10 +97,28 @@ The transient menu marks other namespaces as extensions."
   :type '(repeat string))
 
 (defcustom magento2-cli-interactive-commands
-  '("admin:user:create"
-    "varnish:vcl:generate")
-  "List of interactive commands."
+  '("admin:adobe-ims:enable"
+    "admin:user:create"
+    "module:uninstall"
+    "setup:rollback"
+    "setup:uninstall")
+  "Commands that run in an interactive buffer.
+These prompt for input.  `admin:user:create' and
+`admin:adobe-ims:enable' ask for any required value not given as
+an option.  The uninstall and rollback commands ask for
+confirmation, and with --no-interaction they go ahead without
+asking.  All other commands run with --no-interaction."
   :type '(repeat string))
+
+(defcustom magento2-cli-interactive-options
+  '(("config:sensitive:set" "--interactive" "-i")
+    ("setup:install" "--interactive" "-i"))
+  "Commands that become interactive when given one of these options.
+Each element is (COMMAND OPTION...).  When COMMAND runs with any
+OPTION among its arguments, it runs in an interactive buffer,
+as if it were in `magento2-cli-interactive-commands'."
+  :type '(alist :key-type (string :tag "Command")
+                :value-type (repeat (string :tag "Option"))))
 
 (defcustom magento2-cli-cache-directory
   (locate-user-emacs-file "magento2-cli/cache/")
@@ -388,6 +406,14 @@ is `magento2-cli-run-docker-async', and locally otherwise."
            #'magento2-cli-run-local-interactive)
          command args))
 
+(defun magento2-cli--interactive-p (command args)
+  "Return non-nil if COMMAND with ARGS needs an interactive buffer.
+See `magento2-cli-interactive-commands' and
+`magento2-cli-interactive-options'."
+  (or (member command magento2-cli-interactive-commands)
+      (seq-intersection (cdr (assoc command magento2-cli-interactive-options))
+                        args)))
+
 (defun magento2-cli--safe-run-function-p (value)
   "Return non-nil if VALUE is a known synchronous backend.
 Used as the `safe-local-variable' predicate of
@@ -589,9 +615,10 @@ which are split the way a shell would split them."
 (defun magento2-cli--transient-execute (command-name)
   "Execute COMMAND-NAME with arguments from transient state."
   (let ((args (magento2-cli--build-command-args)))
-    (if (member command-name magento2-cli-interactive-commands)
-        (magento2-cli--transient-execute-interactive command-name)
-      (apply #'magento2-cli--async-command-execute command-name args))))
+    (apply (if (magento2-cli--interactive-p command-name args)
+               #'magento2-cli--interactive-command-execute
+             #'magento2-cli--async-command-execute)
+           command-name args)))
 
 (defun magento2-cli--transient-execute-interactive (command-name)
   "Execute COMMAND-NAME in interactive (comint) mode."
@@ -754,14 +781,15 @@ Every key in the groups is unique."
   "Execute `bin/magento' COMMAND with ARGUMENTS.
 ARGUMENTS is a string that is split into separate arguments the
 way a shell would, so quote an argument that contains spaces.
-Commands in `magento2-cli-interactive-commands' run in an
+Commands in `magento2-cli-interactive-commands', and those given
+an option from `magento2-cli-interactive-options', run in an
 interactive buffer."
   (interactive
    (let ((command (magento2-cli--completion-read-command)))
      (list command
            (read-string (format "Arguments for `bin/magento %s': " command)))))
   (let ((args (and arguments (split-string-shell-command arguments))))
-    (apply (if (member command magento2-cli-interactive-commands)
+    (apply (if (magento2-cli--interactive-p command args)
                #'magento2-cli--interactive-command-execute
              #'magento2-cli--async-command-execute)
            command args)))

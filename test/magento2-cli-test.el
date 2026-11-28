@@ -511,4 +511,31 @@
                  (magento2-cli--infix-arguments "--force" t t)))
   (should-not (magento2-cli--infix-arguments "<value>=" "")))
 
+(ert-deftest magento2-cli-test--interactive-p ()
+  "Prompting commands, and commands given an interactive option, are interactive."
+  (dolist (cmd '("admin:user:create" "admin:adobe-ims:enable"
+                 "module:uninstall" "setup:uninstall" "setup:rollback"))
+    (should (magento2-cli--interactive-p cmd nil)))
+  (should-not (magento2-cli--interactive-p "varnish:vcl:generate" nil))
+  (should-not (magento2-cli--interactive-p "setup:install" '("--cleanup-database")))
+  (should (magento2-cli--interactive-p "setup:install" '("--interactive")))
+  (should (magento2-cli--interactive-p "config:sensitive:set" '("-i")))
+  (should-not (magento2-cli--interactive-p "cache:clean" '("-i"))))
+
+(ert-deftest magento2-cli-test--interactive-option-dispatch ()
+  "`magento2-cli' and the transient run interactive options in comint."
+  (let (called)
+    (cl-letf (((symbol-function 'magento2-cli--interactive-command-execute)
+               (lambda (&rest args) (setq called (cons 'interactive args))))
+              ((symbol-function 'magento2-cli--async-command-execute)
+               (lambda (&rest args) (setq called (cons 'async args))))
+              ((symbol-function 'magento2-cli--build-command-args)
+               (lambda () '("--interactive"))))
+      (magento2-cli "setup:install" "--interactive")
+      (should (equal '(interactive "setup:install" "--interactive") called))
+      (magento2-cli "setup:install" "--cleanup-database")
+      (should (eq 'async (car called)))
+      (magento2-cli--transient-execute "config:sensitive:set")
+      (should (equal '(interactive "config:sensitive:set" "--interactive") called)))))
+
 ;;; magento2-cli-test.el ends here
