@@ -15,31 +15,41 @@
 ;; You should have received a copy of the GNU General Public License
 ;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+;;; Commentary:
+
+;; ERT tests for magento2-cli.el.  Run them with `make test'.  The
+;; fixture in fixtures/ is the output of `bin/magento list --format=json'.
+
 ;;; Code:
 (require 'magento2-cli)
 (require 'cl-lib)
 (require 'ert)
 
-(defvar magento2-cli--test-dir (if load-file-name
-                           (file-name-directory load-file-name)
-                         default-directory)
+(defvar magento2-cli-test--dir
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing the `magento2-cli' test files.")
 
 (defun magento2-cli-test--load-file-to-string (path)
-  "Load the content of a file into a string."
+  "Return the contents of the file at PATH as a string."
   (with-temp-buffer
     (insert-file-contents path)
     (buffer-string)))
 
-(ert-deftest magento2-cli-test--parse-json-string()
+(defun magento2-cli-test--fixture-string ()
+  "Return the `bin/magento list --format=json' fixture as a string."
+  (magento2-cli-test--load-file-to-string
+   (expand-file-name "fixtures/magento2-cli-output.json"
+                     magento2-cli-test--dir)))
+
+(ert-deftest magento2-cli-test--parse-json-string ()
   "Test JSON parsing."
   (let ((output (magento2-cli--parse-json-string
-                 (magento2-cli-test--load-file-to-string "tests/fixtures/magento2-cli-output.json"))))
+                 (magento2-cli-test--fixture-string))))
     (should-not (equal nil (assoc 'commands output)))))
 
 (ert-deftest magento2-cli-test--parse-json-string-with-warnings ()
   "Test JSON parsing when output contains warnings before JSON."
-  (let* ((json (magento2-cli-test--load-file-to-string "tests/fixtures/magento2-cli-output.json"))
+  (let* ((json (magento2-cli-test--fixture-string))
          (noisy-output (concat "PHP Warning: some warning in /var/www/html/vendor/foo.php on line 42\n"
                                "Deprecation Notice: something deprecated\n"
                                json))
@@ -60,7 +70,36 @@
   (should-not (magento2-cli--namespace-extension-p "setup"))
   (should (magento2-cli--namespace-extension-p "xtento"))
   (should (magento2-cli--namespace-extension-p "amasty"))
-  (should (magento2-cli--namespace-extension-p "custom")))
+  (should (magento2-cli--namespace-extension-p "custom"))
+  ;; Commands without a namespace, such as "help", are core.
+  (should-not (magento2-cli--namespace-extension-p
+               (magento2-cli--get-namespace "help"))))
+
+(ert-deftest magento2-cli-test--completion-annotations ()
+  "Command completion annotates candidates with their description."
+  (let (annotate collection)
+    (cl-letf (((symbol-function 'magento2-cli--get-commands-full)
+               (lambda () [((name . "cache:clean") (description . "Clean"))
+                           ((name . "cache:flush") (description . :null))]))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt coll &rest _)
+                 (setq collection coll
+                       annotate (plist-get completion-extra-properties
+                                           :annotation-function))
+                 "cache:clean")))
+      (should (equal "cache:clean" (magento2-cli--completion-read-command)))
+      (should (equal '("cache:clean" "cache:flush") (mapcar #'car collection)))
+      (should (string-suffix-p "Clean" (funcall annotate "cache:clean")))
+      (should-not (funcall annotate "cache:flush")))))
+
+(ert-deftest magento2-cli-test--defcustoms ()
+  "User options are customizable and safe only for the built-in backends."
+  (dolist (var '(magento2-cli-executable-bin magento2-cli-docker-container
+                 magento2-cli-run-function magento2-cli-run-async-function
+                 magento2-cli-core-namespaces))
+    (should (custom-variable-p var)))
+  (should (safe-local-variable-p 'magento2-cli-docker-container "web"))
+  (should-not (safe-local-variable-p 'magento2-cli-executable-bin "/bin/sh")))
 
 (ert-deftest magento2-cli-test--extract-namespaces ()
   "Test command grouping by namespace."
@@ -157,7 +196,7 @@
       (should (equal "list" (nth 4 (cdr result)))))))
 
 (ert-deftest magento2-cli-test--direnv-wrap-with-envrc-active ()
-  "Test direnv-wrap when envrc.el is active (buffer-local process-environment)."
+  "Test direnv-wrap when envrc.el makes `process-environment' buffer-local."
   (cl-letf (((symbol-function 'magento2-cli--find-envrc-dir)
              (lambda () "/tmp/project/"))
             ((symbol-function 'executable-find)
@@ -174,7 +213,7 @@
   (should (null (magento2-cli--envrc-extra-env))))
 
 (ert-deftest magento2-cli-test--command-execute-dispatches ()
-  "Test that command-execute dispatches through run-function."
+  "Test that `magento2-cli--command-execute' uses `magento2-cli-run-function'."
   (let* ((called-with nil)
          (magento2-cli-run-function
           (lambda (command &rest args)
@@ -190,12 +229,6 @@
                   :type 'user-error)))
 
 ;;; Helpers
-
-(defun magento2-cli-test--fixture-string ()
-  "Return the `bin/magento list --format=json' fixture as a string."
-  (magento2-cli-test--load-file-to-string
-   (expand-file-name "tests/fixtures/magento2-cli-output.json"
-                     magento2-cli--test-dir)))
 
 (defun magento2-cli-test--fixture-commands ()
   "Return the public commands of the fixture, as the package sees them."
@@ -242,7 +275,7 @@
 (ert-deftest magento2-cli-test--cache-round-trip ()
   "Fetching saves the cache; the disk cache equals the memory cache."
   (let* ((cache-dir (make-temp-file
-                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+                     (expand-file-name "test-cache-" magento2-cli-test--dir) t))
          (project-root (file-name-as-directory cache-dir))
          (magento2-cli-cache-directory (expand-file-name "cache/" cache-dir))
          (magento2-cli--command-cache (make-hash-table :test 'equal))
@@ -266,7 +299,7 @@
 (ert-deftest magento2-cli-test--cache-non-ascii ()
   "The cache keeps non-ASCII text intact."
   (let* ((cache-dir (make-temp-file
-                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+                     (expand-file-name "test-cache-" magento2-cli-test--dir) t))
          (magento2-cli-cache-directory cache-dir)
          (commands [((name . "foo:bar") (description . "Zażółć gęślą jaźń"))]))
     (unwind-protect
@@ -278,7 +311,7 @@
 (ert-deftest magento2-cli-test--load-cache-corrupt ()
   "A corrupt cache file reads as no cache."
   (let* ((cache-dir (make-temp-file
-                     (expand-file-name "test-cache-" magento2-cli--test-dir) t))
+                     (expand-file-name "test-cache-" magento2-cli-test--dir) t))
          (magento2-cli-cache-directory cache-dir))
     (unwind-protect
         (progn
