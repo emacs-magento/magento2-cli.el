@@ -191,9 +191,9 @@
       (should (equal "direnv" (car result)))
       (should (equal "exec" (nth 0 (cdr result))))
       (should (string-match-p "project" (nth 1 (cdr result))))
-      (should (equal "--" (nth 2 (cdr result))))
-      (should (equal "bin/magento" (nth 3 (cdr result))))
-      (should (equal "list" (nth 4 (cdr result)))))))
+      ;; `direnv exec DIR COMMAND...' has no `--' separator.
+      (should (equal "bin/magento" (nth 2 (cdr result))))
+      (should (equal "list" (nth 3 (cdr result)))))))
 
 (ert-deftest magento2-cli-test--direnv-wrap-with-envrc-active ()
   "Test direnv-wrap when envrc.el makes `process-environment' buffer-local."
@@ -386,7 +386,9 @@
         (magento2-cli-docker-container "web")
         called)
     (cl-letf (((symbol-function 'compilation-start)
-               (lambda (&rest args) (setq called args) nil)))
+               (lambda (&rest args)
+                 (setq called args)
+                 (get-buffer-create " *magento2-cli-test*"))))
       (magento2-cli "admin:user:create" "--admin-user=foo")
       (should (string-prefix-p "docker exec -i -t web " (car called)))
       (should (string-match-p "admin" (car called)))
@@ -401,10 +403,15 @@
         (magento2-cli-docker-container "web")
         called)
     (cl-letf (((symbol-function 'compilation-start)
-               (lambda (&rest args) (setq called args) nil))
+               (lambda (&rest args)
+                 (setq called args)
+                 (get-buffer-create " *magento2-cli-test*")))
               ((symbol-function 'magento2-cli--direnv-wrap)
                (lambda (program args) (cons program args))))
-      (magento2-cli-run-local-async "cache:clean")
+      (with-current-buffer (magento2-cli-run-local-async "cache:clean")
+        (should (memq #'ansi-color-compilation-filter
+                      (buffer-local-value 'compilation-filter-hook
+                                          (current-buffer)))))
       (should (equal "make -k " compile-command))
       (should (string-match-p "bin/magento" (car called)))
       (should (equal "*magento2-cli*" (funcall (nth 2 called) 'compilation-mode)))
@@ -474,7 +481,7 @@
   "JSON false in `accept_value' and `is_required' counts as false."
   (let* ((groups (magento2-cli--command-transient-groups
                   (magento2-cli-test--find-command "cache:clean")))
-         (types (magento2-cli-test--group-spec-by-name groups "<types>")))
+         (types (magento2-cli-test--group-spec-by-name groups "<types...>")))
     (should types)
     (should-not (string-prefix-p "[required]" (nth 1 types))))
   (let* ((groups (magento2-cli--command-transient-groups
@@ -484,5 +491,24 @@
     (should (eq 'transient-switch (plist-get (nthcdr 3 raw) :class)))
     (should (eq 'transient-option (plist-get (nthcdr 3 fmt) :class)))
     (should (string-match-p "(default: txt)" (nth 1 fmt)))))
+
+(ert-deftest magento2-cli-test--array-arguments-split ()
+  "Array arguments pass each space-separated value separately."
+  (let* ((groups (magento2-cli--command-transient-groups
+                  (magento2-cli-test--find-command "module:status")))
+         (spec (magento2-cli-test--group-spec-by-name groups "<module-names...>")))
+    (should spec)
+    (should (equal "<module-names...>=" (plist-get (nthcdr 3 spec) :argument)))
+    (should (string-match-p "space-separated" (nth 1 spec))))
+  (should (equal '("Magento_Store" "Magento_Cms")
+                 (magento2-cli--infix-arguments
+                  "<module-names...>=" "Magento_Store Magento_Cms")))
+  (should (equal '("a b")
+                 (magento2-cli--infix-arguments "<value>=" "a b")))
+  (should (equal '("--theme=Magento/luma")
+                 (magento2-cli--infix-arguments "--theme=" "Magento/luma")))
+  (should (equal '("--force")
+                 (magento2-cli--infix-arguments "--force" t t)))
+  (should-not (magento2-cli--infix-arguments "<value>=" "")))
 
 ;;; magento2-cli-test.el ends here

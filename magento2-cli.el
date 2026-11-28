@@ -41,6 +41,7 @@
 ;; and `magento2-cli-docker-container', for example in `.dir-locals.el'.
 
 ;;; Code:
+(require 'ansi-color)
 (require 'cl-lib)
 (require 'compile)
 (require 'seq)
@@ -251,7 +252,7 @@ Returns a cons of (program . args)."
                         (magento2-cli--find-envrc-dir))))
     (if envrc-dir
         (cons "direnv"
-              (append (list "exec" (expand-file-name envrc-dir) "--" program)
+              (append (list "exec" (expand-file-name envrc-dir) program)
                       args))
       (cons program args))))
 
@@ -268,7 +269,13 @@ Returns a cons of (program . args)."
 With COMINT non-nil, run it in `comint-mode' so it can read input.
 Unlike `compile', this leaves `compile-command' and the
 *compilation* buffer alone."
-  (compilation-start command comint #'magento2-cli--compilation-buffer-name))
+  (let ((buffer (compilation-start command comint
+                                   #'magento2-cli--compilation-buffer-name)))
+    ;; `bin/magento' colours its output; render it instead of
+    ;; showing raw escape sequences.
+    (with-current-buffer buffer
+      (add-hook 'compilation-filter-hook #'ansi-color-compilation-filter nil t))
+    buffer))
 
 (defun magento2-cli-run-local (command &rest args)
   "Run magento COMMAND with ARGS locally via `process-file'.
@@ -278,12 +285,26 @@ Falls back to direnv CLI when envrc is not active but .envrc exists."
          (executable (expand-file-name magento2-cli-executable-bin))
          (full-args (append (list command "--no-interaction") args))
          (wrapped (magento2-cli--direnv-wrap executable full-args))
-         (buf (generate-new-buffer " *magento2-cli*")))
+         (buf (generate-new-buffer " *magento2-cli*"))
+         (stderr-file (make-temp-file "magento2-cli-stderr")))
     (unwind-protect
-        (progn
-          (apply #'process-file (car wrapped) nil buf nil (cdr wrapped))
+        (let ((status (apply #'process-file (car wrapped) nil
+                             (list buf stderr-file) nil (cdr wrapped))))
+          (unless (eql status 0)
+            (error "`%s %s' failed (%s): %s"
+                   magento2-cli-executable-bin command status
+                   (magento2-cli--output-tail
+                    (with-temp-buffer
+                      (insert-file-contents stderr-file)
+                      (buffer-string)))))
           (with-current-buffer buf (buffer-string)))
-      (kill-buffer buf))))
+      (kill-buffer buf)
+      (delete-file stderr-file))))
+
+(defun magento2-cli--output-tail (output &optional lines)
+  "Return the last LINES (default 5) non-empty lines of OUTPUT."
+  (let ((all (split-string (ansi-color-filter-apply output) "\n" t "[ \t\r]+")))
+    (string-join (last all (or lines 5)) "\n")))
 
 (defun magento2-cli-run-local-async (command &rest args)
   "Run magento COMMAND with ARGS locally via `compile'.
@@ -513,15 +534,19 @@ Return a cons of (SPEC . UPDATED-USED-KEYS)."
   (let* ((name (alist-get 'name arg-def))
          (description (alist-get 'description arg-def))
          (is-required (eq (alist-get 'is_required arg-def) t))
+         (is-array (eq (alist-get 'is_array arg-def) t))
          (key-result (magento2-cli--generate-key
                       name used-keys magento2-cli--infix-key-prefixes))
          (key (car key-result))
          (desc (magento2-cli--describe-with-default
-                (concat (if is-required "[required] " "") (or description name))
-                (alist-get 'default arg-def))))
-    (cons `(,key ,desc ,(concat "<" name ">")
+                (concat (if is-required "[required] " "")
+                        (or description name)
+                        (if is-array " (space-separated)" ""))
+                (alist-get 'default arg-def)))
+         (label (concat "<" name (if is-array "..." "") ">")))
+    (cons `(,key ,desc ,label
                  :class transient-option
-                 :argument ,(concat "<" name ">="))
+                 :argument ,(concat label "="))
           (cdr key-result))))
 
 ;;; Transient Command Execution
@@ -535,23 +560,31 @@ Return a cons of (SPEC . UPDATED-USED-KEYS)."
         (let ((value (and (slot-boundp obj 'value) (oref obj value)))
               (argument (and (slot-boundp obj 'argument) (oref obj argument))))
           (when (and value argument)
-            (cond
-             ;; Switch (boolean flag) - argument doesn't end with =
-             ((and (cl-typep obj 'transient-switch)
-                   (not (string-suffix-p "=" argument)))
-              (push argument args))
-             ;; Value provided
-             ((and (stringp value) (not (string-empty-p value)))
-              (cond
-               ;; Positional argument: <name>= -> just use value
-               ((string-prefix-p "<" argument)
-                (push value args))
-               ;; Option: --name= -> --name=value
-               ((string-suffix-p "=" argument)
-                (push (concat (string-remove-suffix "=" argument) "=" value) args))
-               ;; Other: just use value
-               (t (push value args)))))))))
+            (setq args (append (reverse
+                                (magento2-cli--infix-arguments
+                                 argument value
+                                 (cl-typep obj 'transient-switch)))
+                               args))))))
     (nreverse args)))
+
+(defun magento2-cli--infix-arguments (argument value &optional switch)
+  "Return the command-line arguments for an infix set to VALUE.
+ARGUMENT is the infix's argument: `--name' for a SWITCH,
+`--name=' for an option, `<name>=' for a positional argument and
+`<name...>=' for a positional argument that takes several values,
+which are split the way a shell would split them."
+  (cond
+   ((and switch (not (string-suffix-p "=" argument)))
+    (list argument))
+   ((not (and (stringp value) (not (string-empty-p value))))
+    nil)
+   ((string-suffix-p "...>=" argument)
+    (split-string-shell-command value))
+   ((string-prefix-p "<" argument)
+    (list value))
+   ((string-suffix-p "=" argument)
+    (list (concat argument value)))
+   (t (list value))))
 
 (defun magento2-cli--transient-execute (command-name)
   "Execute COMMAND-NAME with arguments from transient state."
@@ -651,7 +684,9 @@ Every key in the groups is unique."
         (push (list key
                     (format "%s - %s" cmd-name (or cmd-desc ""))
                     `(lambda () (interactive)
-                       (magento2-cli--define-command-transient ',cmd)))
+                       (magento2-cli--define-command-transient ',cmd))
+                    ;; Nest the command menu so "q" returns here.
+                    :transient 'transient--do-stack)
               cmd-infixes)))
     ;; Create transient dynamically
     (let ((prefix-sym (intern (concat "magento2-cli-ns--" namespace))))
@@ -690,7 +725,9 @@ Every key in the groups is unique."
         (push (list key
                     (format "%s (%d)" display-name (length ns-commands))
                     `(lambda () (interactive)
-                       (magento2-cli--define-namespace-transient ,ns ',ns-commands)))
+                       (magento2-cli--define-namespace-transient ,ns ',ns-commands))
+                    ;; Nest the namespace menu so "q" returns here.
+                    :transient 'transient--do-stack)
               suffixes)))
     (nreverse suffixes)))
 
