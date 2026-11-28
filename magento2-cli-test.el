@@ -200,15 +200,15 @@
 (defun magento2-cli-test--fixture-commands ()
   "Return the public commands of the fixture, as the package sees them."
   (seq-remove (lambda (cmd)
-                (string-prefix-p "_" (magento2-cli--aget 'name cmd)))
-              (magento2-cli--aget
+                (string-prefix-p "_" (alist-get 'name cmd)))
+              (alist-get
                'commands
                (magento2-cli--parse-json-string
                 (magento2-cli-test--fixture-string)))))
 
 (defun magento2-cli-test--find-command (name)
   "Return the fixture definition of command NAME."
-  (seq-find (lambda (cmd) (equal name (magento2-cli--aget 'name cmd)))
+  (seq-find (lambda (cmd) (equal name (alist-get 'name cmd)))
             (magento2-cli-test--fixture-commands)))
 
 (defun magento2-cli-test--group-keys (groups)
@@ -411,8 +411,8 @@
     (seq-doseq (cmd commands)
       (let ((keys (magento2-cli-test--group-keys
                    (magento2-cli--command-transient-groups cmd))))
-        (should (equal (list (magento2-cli--aget 'name cmd) nil)
-                       (list (magento2-cli--aget 'name cmd)
+        (should (equal (list (alist-get 'name cmd) nil)
+                       (list (alist-get 'name cmd)
                              (magento2-cli-test--duplicates keys))))))))
 
 (ert-deftest magento2-cli-test--namespace-transient-keys-unique ()
